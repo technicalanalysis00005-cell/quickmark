@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""
+quickmark - Bookmark directories and navigate to them instantly.
+
+Usage:
+    quickmark save <name> [path]    Save a directory bookmark
+    quickmark go <name>             Print path to bookmark (use with cd)
+    quickmark show <name>           Show bookmark path
+    quickmark list                  List all bookmarks
+    quickmark remove <name>         Remove a bookmark
+    quickmark search <query>        Search bookmarks by name or path
+    quickmark export <file>         Export bookmarks to JSON
+    quickmark import <file>         Import bookmarks from JSON
+    quickmark help                  Show this help
+"""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+BOOKMARKS_DIR = Path.home() / ".quickmark"
+BOOKMARKS_FILE = BOOKMARKS_DIR / "bookmarks.json"
+
+
+def ensure_store():
+    """Create bookmarks directory and file if they don't exist."""
+    BOOKMARKS_DIR.mkdir(parents=True, exist_ok=True)
+    if not BOOKMARKS_FILE.exists():
+        BOOKMARKS_FILE.write_text(json.dumps({}, indent=2))
+
+
+def load_bookmarks() -> dict:
+    """Load bookmarks from the JSON store."""
+    ensure_store()
+    try:
+        return json.loads(BOOKMARKS_FILE.read_text())
+    except (json.JSONDecodeError, FileNotFoundError):
+        return {}
+
+
+def save_bookmarks(bookmarks: dict):
+    """Save bookmarks to the JSON store."""
+    ensure_store()
+    BOOKMARKS_FILE.write_text(json.dumps(bookmarks, indent=2) + "\n")
+
+
+def cmd_save(name: str, path: str = None):
+    """Save a directory as a bookmark."""
+    if path is None:
+        path = os.getcwd()
+
+    resolved = Path(path).expanduser().resolve()
+
+    if not resolved.exists():
+        print(f"Error: path does not exist: {resolved}", file=sys.stderr)
+        return 1
+
+    if not resolved.is_dir():
+        print(f"Error: not a directory: {resolved}", file=sys.stderr)
+        return 1
+
+    bookmarks = load_bookmarks()
+    bookmarks[name] = str(resolved)
+    save_bookmarks(bookmarks)
+    print(f"Saved: {name} -> {resolved}")
+    return 0
+
+
+def cmd_go(name: str):
+    """Print the path for a bookmark (for use with cd)."""
+    bookmarks = load_bookmarks()
+
+    if name not in bookmarks:
+        # Try fuzzy match
+        matches = [k for k in bookmarks if name.lower() in k.lower()]
+        if len(matches) == 1:
+            name = matches[0]
+        elif len(matches) > 1:
+            print(f"Ambiguous bookmark '{name}'. Matches: {', '.join(matches)}", file=sys.stderr)
+            return 1
+        else:
+            print(f"Bookmark not found: {name}", file=sys.stderr)
+            print("Available bookmarks:", file=sys.stderr)
+            for k in sorted(bookmarks):
+                print(f"  {k}", file=sys.stderr)
+            return 1
+
+    path = bookmarks[name]
+
+    if not Path(path).exists():
+        print(f"Warning: directory no longer exists: {path}", file=sys.stderr)
+        print(path)
+        return 1
+
+    print(path)
+    return 0
+
+
+def cmd_show(name: str):
+    """Show a bookmark's path with details."""
+    bookmarks = load_bookmarks()
+
+    if name not in bookmarks:
+        print(f"Bookmark not found: {name}", file=sys.stderr)
+        return 1
+
+    path = bookmarks[name]
+    exists = Path(path).exists()
+    status = "✓ exists" if exists else "✗ missing"
+
+    print(f"{name}")
+    print(f"  Path:   {path}")
+    print(f"  Status: {status}")
+
+    if exists:
+        items = list(Path(path).iterdir())
+        dirs = sum(1 for i in items if i.is_dir())
+        files = sum(1 for i in items if i.is_file())
+        print(f"  Contents: {dirs} dirs, {files} files")
+
+    return 0
+
+
+def cmd_list():
+    """List all bookmarks."""
+    bookmarks = load_bookmarks()
+
+    if not bookmarks:
+        print("No bookmarks saved yet.")
+        print(f"Use 'quickmark save <name>' to bookmark the current directory.")
+        return 0
+
+    # Find longest name for alignment
+    max_name = max(len(k) for k in bookmarks)
+    max_name = max(max_name, 4)  # at least "Name" width
+
+    print(f"{'Name':<{max_name}}  Path")
+    print(f"{'─' * max_name}  {'─' * 40}")
+
+    for name in sorted(bookmarks):
+        path = bookmarks[name]
+        exists = Path(path).exists()
+        marker = " " if exists else "!"
+        print(f"{name:<{max_name}}  {marker} {path}")
+
+    print(f"\n{len(bookmarks)} bookmark(s)")
+    missing = sum(1 for p in bookmarks.values() if not Path(p).exists())
+    if missing:
+        print(f"(!) {missing} missing directory/directories")
+
+    return 0
+
+
+def cmd_remove(name: str):
+    """Remove a bookmark."""
+    bookmarks = load_bookmarks()
+
+    if name not in bookmarks:
+        print(f"Bookmark not found: {name}", file=sys.stderr)
+        return 1
+
+    path = bookmarks.pop(name)
+    save_bookmarks(bookmarks)
+    print(f"Removed: {name} ({path})")
+    return 0
+
+
+def cmd_search(query: str):
+    """Search bookmarks by name or path."""
+    bookmarks = load_bookmarks()
+    query_lower = query.lower()
+
+    matches = {
+        k: v for k, v in bookmarks.items()
+        if query_lower in k.lower() or query_lower in v.lower()
+    }
+
+    if not matches:
+        print(f"No bookmarks matching: {query}")
+        return 0
+
+    max_name = max(len(k) for k in matches)
+
+    for name in sorted(matches):
+        path = matches[name]
+        print(f"{name:<{max_name}}  {path}")
+
+    print(f"\n{len(matches)} match(es)")
+    return 0
+
+
+def cmd_export(filepath: str):
+    """Export bookmarks to a JSON file."""
+    bookmarks = load_bookmarks()
+    output = Path(filepath).expanduser().resolve()
+    output.write_text(json.dumps(bookmarks, indent=2) + "\n")
+    print(f"Exported {len(bookmarks)} bookmark(s) to {output}")
+    return 0
+
+
+def cmd_import(filepath: str):
+    """Import bookmarks from a JSON file."""
+    source = Path(filepath).expanduser().resolve()
+
+    if not source.exists():
+        print(f"File not found: {source}", file=sys.stderr)
+        return 1
+
+    try:
+        imported = json.loads(source.read_text())
+    except json.JSONDecodeError as e:
+        print(f"Invalid JSON: {e}", file=sys.stderr)
+        return 1
+
+    if not isinstance(imported, dict):
+        print("Error: import file must be a JSON object mapping names to paths", file=sys.stderr)
+        return 1
+
+    bookmarks = load_bookmarks()
+    added = 0
+    updated = 0
+
+    for name, path in imported.items():
+        if not isinstance(path, str):
+            print(f"Skipping '{name}': path must be a string", file=sys.stderr)
+            continue
+        if name in bookmarks:
+            updated += 1
+        else:
+            added += 1
+        bookmarks[name] = path
+
+    save_bookmarks(bookmarks)
+    print(f"Imported: {added} new, {updated} updated ({len(imported)} total)")
+    return 0
+
+
+def cmd_help():
+    """Show help text."""
+    print(__doc__.strip())
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+
+    if not args:
+        return cmd_help()
+
+    command = args[0].lower()
+
+    if command == "save":
+        if len(args) < 2:
+            print("Usage: quickmark save <name> [path]", file=sys.stderr)
+            return 1
+        name = args[1]
+        path = args[2] if len(args) > 2 else None
+        return cmd_save(name, path)
+
+    elif command == "go":
+        if len(args) < 2:
+            print("Usage: quickmark go <name>", file=sys.stderr)
+            return 1
+        return cmd_go(args[1])
+
+    elif command == "show":
+        if len(args) < 2:
+            print("Usage: quickmark show <name>", file=sys.stderr)
+            return 1
+        return cmd_show(args[1])
+
+    elif command in ("list", "ls"):
+        return cmd_list()
+
+    elif command in ("remove", "rm", "delete"):
+        if len(args) < 2:
+            print("Usage: quickmark remove <name>", file=sys.stderr)
+            return 1
+        return cmd_remove(args[1])
+
+    elif command == "search":
+        if len(args) < 2:
+            print("Usage: quickmark search <query>", file=sys.stderr)
+            return 1
+        return cmd_search(args[1])
+
+    elif command == "export":
+        if len(args) < 2:
+            print("Usage: quickmark export <file>", file=sys.stderr)
+            return 1
+        return cmd_export(args[1])
+
+    elif command == "import":
+        if len(args) < 2:
+            print("Usage: quickmark import <file>", file=sys.stderr)
+            return 1
+        return cmd_import(args[1])
+
+    elif command in ("help", "-h", "--help"):
+        return cmd_help()
+
+    else:
+        print(f"Unknown command: {command}", file=sys.stderr)
+        print("Run 'quickmark help' for usage.", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
